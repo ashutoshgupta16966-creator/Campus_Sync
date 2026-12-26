@@ -26,41 +26,28 @@ export interface ModelTier {
 
 /**
  * Ordered multi-tier model fallback chain.
- * Tier 1: claude-opus-4.8
- * Tier 2: claude-sonnet-4.6
- * Tier 3: gemini-3.8-flash
- * Tier 4: gemini-3.7-flash
- * Tier 5: gemini-3.6-flash
+ * 1. gemini-3.8-flash (Primary - fast & low cost)
+ * 2. gemini-3.6-flash (Fallback 1)
+ * 3. claude-fable-5   (Fallback 2)
+ * 4. claude-sonnet-5  (Fallback 3 - final backup)
  */
 export const FALLBACK_CHAIN: ModelTier[] = [
-  { provider: "anthropic", model: "claude-opus-4.8" },
-  { provider: "anthropic", model: "claude-sonnet-4.6" },
   { provider: "gemini", model: "gemini-3.8-flash" },
-  { provider: "gemini", model: "gemini-3.7-flash" },
   { provider: "gemini", model: "gemini-3.6-flash" },
+  { provider: "anthropic", model: "claude-fable-5" },
+  { provider: "anthropic", model: "claude-sonnet-5" },
 ];
 
 export const DEFAULT_MODELS = [
-  "claude-opus-4.8",
-  "claude-sonnet-4.6",
   "gemini-3.8-flash",
-  "gemini-3.7-flash",
   "gemini-3.6-flash",
+  "claude-fable-5",
+  "claude-sonnet-5",
 ] as const;
 
 export const FALLBACK_MODELS = DEFAULT_MODELS;
 
 export function getModelList(): string[] {
-  const envModels = process.env["GEMINI_MODELS"];
-  if (envModels && typeof envModels === "string" && envModels.trim()) {
-    const parsed = envModels
-      .split(",")
-      .map((m) => m.trim())
-      .filter(Boolean);
-    if (parsed.length > 0) {
-      return parsed;
-    }
-  }
   return [...DEFAULT_MODELS];
 }
 
@@ -117,12 +104,6 @@ export function getServerApiKey(): string {
   throw new Error(
     "Server configuration error: GEMINI_API_KEY is not set in environment variables."
   );
-}
-
-export function extractSuggestedModel(errorMessage: string | undefined): string | null {
-  if (!errorMessage || typeof errorMessage !== "string") return null;
-  const match = errorMessage.match(/(?:use|suggested|try|recommend(?:ed)?)\s+[`"']?([a-zA-Z0-9.-]+)[`"']?/i);
-  return match ? match[1] ?? null : null;
 }
 
 /**
@@ -378,11 +359,10 @@ export interface StreamAttemptResult {
   text: string;
   result: string;
   error?: any;
-  suggestedModel?: string | null;
 }
 
 /**
- * Streams a single model with a 35s hard timeout and 15s chunk-stall watchdog.
+ * Streams a single model with a 25s hard timeout and 15s chunk-stall watchdog.
  * Collects text chunks and invokes onChunk callback as chunks arrive.
  */
 export async function streamSingleModel({
@@ -404,7 +384,7 @@ export async function streamSingleModel({
   geminiApiKey: string | null;
   onChunk: (chunk: string) => void;
 }): Promise<StreamAttemptResult> {
-  const OVERALL_TIMEOUT_MS = 35000; // 35 seconds
+  const OVERALL_TIMEOUT_MS = 25000; // 25 seconds
   const STALL_TIMEOUT_MS = 15000; // 15 seconds
 
   const controller = new AbortController();
@@ -413,7 +393,7 @@ export async function streamSingleModel({
 
   const overallTimer = setTimeout(() => {
     timedOut = true;
-    controller.abort("timeout (35s)");
+    controller.abort("timeout (25s)");
   }, OVERALL_TIMEOUT_MS);
 
   let stallTimer: NodeJS.Timeout | null = null;
@@ -509,7 +489,6 @@ export async function streamSingleModel({
         text: "",
         result: "empty answer",
         error: new Error("Empty response received from model stream"),
-        suggestedModel: null,
       };
     }
 
@@ -517,12 +496,11 @@ export async function streamSingleModel({
       success: true,
       text: accumulatedText,
       result: "success",
-      suggestedModel: null,
     };
   } catch (err: any) {
     let resultType = "error";
     if (timedOut) {
-      resultType = "timeout (35s)";
+      resultType = "timeout (25s)";
     } else if (stalled) {
       resultType = "stalled (no chunk for 15s)";
     } else if (err?.name === "AbortError") {
@@ -533,14 +511,11 @@ export async function streamSingleModel({
       resultType = err?.message || String(err);
     }
 
-    const suggestedModel = extractSuggestedModel(err?.message);
-
     return {
       success: false,
       text: "",
       result: resultType,
       error: err,
-      suggestedModel,
     };
   } finally {
     clearTimeout(overallTimer);
@@ -550,7 +525,7 @@ export async function streamSingleModel({
 
 /**
  * Executes the multi-tier fallback chain with streaming and partial-answer continuation.
- * Follows tiers: Claude Opus 4.8 -> Claude Sonnet 4.6 -> Gemini 3.8 Flash -> 3.7 -> 3.6.
+ * Follows tiers: gemini-3.8-flash -> gemini-3.6-flash -> claude-fable-5 -> claude-sonnet-5.
  * Logs backend telemetry only; user never sees model switching.
  */
 export async function callMultiModelWithContinuation(content: {
@@ -565,6 +540,7 @@ export async function callMultiModelWithContinuation(content: {
   let partialText = "";
   let finalStatus = "all_failed";
   let tiersAttempted = 0;
+  const modelsUsed: string[] = [];
 
   const languageInstruction = content.language
     ? `\n\nCRITICAL LANGUAGE REQUIREMENT: All headings, explanations, bullet points, and extracted terms must be written strictly in ${content.language}.`
@@ -616,10 +592,12 @@ export async function callMultiModelWithContinuation(content: {
       partialText = isContinuation
         ? joinContinuationText(partialText, res.text)
         : res.text;
+      modelsUsed.push(model);
 
       console.log(
         `[CampusSync Backend] [Tier ${tierNumber}: ${model}] END at ${new Date(tierEndTime).toISOString()} | Elapsed: ${elapsedMs}ms | Result: success | Total chars: ${partialText.length}`
       );
+      console.log(`[CampusSync Backend] Request answered by model: ${model} (${provider}) in ${elapsedMs}ms`);
       finalStatus = "success";
       break;
     }
@@ -634,44 +612,15 @@ export async function callMultiModelWithContinuation(content: {
       partialText = isContinuation
         ? joinContinuationText(partialText, tierAccumulatedText)
         : tierAccumulatedText;
+      modelsUsed.push(`${model} (partial)`);
       console.log(`[CampusSync Backend] [Tier ${tierNumber}: ${model}] Preserved ${tierAccumulatedText.length} partial characters for next tier continuation.`);
-    }
-
-    // Check if error suggests a replacement model name
-    if (res.suggestedModel) {
-      console.log(`[CampusSync Backend] [Tier ${tierNumber}: ${model}] Model suggested replacement: ${res.suggestedModel}. Attempting suggested model...`);
-      const sugStartTime = Date.now();
-      let sugAccumulated = "";
-      const sugRes = await streamSingleModel({
-        provider,
-        modelName: res.suggestedModel,
-        content,
-        partialText,
-        effectiveSystemPrompt,
-        anthropicApiKey: anthropicKey,
-        geminiApiKey: geminiKey,
-        onChunk: (chunk) => {
-          sugAccumulated += chunk;
-        },
-      });
-      const sugElapsedMs = Date.now() - sugStartTime;
-      if (sugRes.success && sugRes.text) {
-        partialText = isContinuation
-          ? joinContinuationText(partialText, sugRes.text)
-          : sugRes.text;
-        console.log(`[CampusSync Backend] [Suggested: ${res.suggestedModel}] SUCCESS in ${sugElapsedMs}ms | Total chars: ${partialText.length}`);
-        finalStatus = "success";
-        break;
-      }
-      if (sugAccumulated.trim().length > 0) {
-        partialText = joinContinuationText(partialText, sugAccumulated);
-      }
     }
   }
 
   const totalElapsedMs = Date.now() - requestStartTime;
+  const answeredBy = modelsUsed.length > 0 ? modelsUsed.join(" -> ") : "none";
   console.log(
-    `[CampusSync Backend] Total request time: ${totalElapsedMs}ms across ${tiersAttempted} tiers attempted. Final status: ${finalStatus} | Total characters: ${partialText.length}`
+    `[CampusSync Backend] Total request time: ${totalElapsedMs}ms across ${tiersAttempted} tiers attempted. Answered by: ${answeredBy} | Final status: ${finalStatus} | Total characters: ${partialText.length}`
   );
 
   return {

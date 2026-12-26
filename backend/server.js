@@ -4,7 +4,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import { GoogleGenerativeAI } from '@google/generative-ai';
 import { fileURLToPath } from 'url';
 import { dirname, join, resolve } from 'path';
-import { existsSync, readdirSync, readFileSync } from 'fs';
+import { existsSync, readdirSync } from 'fs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -14,9 +14,11 @@ const PORT = process.env.PORT || 10000;
 
 // ─── Static Asset Serving (from Vite/Nitro build output) ─────────────────────
 // Serve compiled frontend assets at /assets/* so the browser can load
-// JS/CSS chunks emitted by `vite build` into .output/public/assets/.
+// JS/CSS chunks emitted by the frontend build (../frontend/.output/public or ../frontend/dist).
 // This is needed when Render serves both the API and the frontend from the same service.
-const PUBLIC_DIR = resolve(__dirname, '.output', 'public');
+const FRONTEND_OUTPUT_PUBLIC = resolve(__dirname, '..', 'frontend', '.output', 'public');
+const FRONTEND_DIST = resolve(__dirname, '..', 'frontend', 'dist');
+const PUBLIC_DIR = existsSync(FRONTEND_OUTPUT_PUBLIC) ? FRONTEND_OUTPUT_PUBLIC : FRONTEND_DIST;
 if (existsSync(PUBLIC_DIR)) {
   // Serve /assets/* with long-term caching headers (hashed filenames)
   app.use(
@@ -30,7 +32,7 @@ if (existsSync(PUBLIC_DIR)) {
   app.use(express.static(PUBLIC_DIR, { index: false }));
   console.log(`[CampusSync Backend] Serving static assets from ${PUBLIC_DIR}`);
 } else {
-  console.log('[CampusSync Backend] No .output/public directory found — API-only mode.');
+  console.log('[CampusSync Backend] No frontend build directory found — API-only mode.');
 }
 
 // Enable CORS for all origins (frontend on Vercel, Render, or localhost)
@@ -50,7 +52,7 @@ app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 // ─── 1. Health Check Routes ──────────────────────────────────────────────────
 
 // Build the HTML app shell once at startup and cache it.
-// Reads the hashed asset filenames from .output/public/assets/ so the
+// Reads the hashed asset filenames from the built frontend assets directory so the
 // <script> and <link> tags are always up-to-date after each build.
 let _htmlShell = null;
 function getHtmlShell() {
@@ -134,11 +136,10 @@ app.get('/api/health', (req, res) => {
 
 // Multi-tier model fallback chain in strict priority order
 const FALLBACK_CHAIN = [
-  { provider: 'anthropic', model: 'claude-opus-4.8' },
-  { provider: 'anthropic', model: 'claude-sonnet-4.6' },
-  { provider: 'gemini', model: 'gemini-3.8-flash' },
-  { provider: 'gemini', model: 'gemini-3.7-flash' },
-  { provider: 'gemini', model: 'gemini-3.6-flash' },
+  { provider: 'gemini', model: 'gemini-3.8-flash' },   // Primary - fast & low cost
+  { provider: 'gemini', model: 'gemini-3.6-flash' },   // Fallback 1
+  { provider: 'anthropic', model: 'claude-fable-5' },  // Fallback 2
+  { provider: 'anthropic', model: 'claude-sonnet-5' }, // Fallback 3 - final backup
 ];
 
 const HARDCODED_FALLBACK = {
@@ -186,12 +187,6 @@ function getGeminiApiKey() {
     return envKey.trim();
   }
   return null;
-}
-
-function extractSuggestedModel(errorMessage) {
-  if (!errorMessage || typeof errorMessage !== 'string') return null;
-  const match = errorMessage.match(/(?:use|suggested|try|recommend(?:ed)?)\s+[`"']?([a-zA-Z0-9.-]+)[`"']?/i);
-  return match ? match[1] : null;
 }
 
 function joinContinuationText(existingText, incomingText) {
@@ -429,7 +424,7 @@ function parseSummaryResponse(rawText) {
 }
 
 /**
- * Streams a single model with a 35s hard timeout and 15s chunk-stall watchdog.
+ * Streams a single model with a 25s hard timeout and 15s chunk-stall watchdog.
  * Collects text chunks and invokes onChunk callback as chunks arrive.
  */
 async function streamSingleModel({
@@ -442,7 +437,7 @@ async function streamSingleModel({
   geminiApiKey,
   onChunk,
 }) {
-  const OVERALL_TIMEOUT_MS = 35000; // 35 seconds
+  const OVERALL_TIMEOUT_MS = 25000; // 25 seconds
   const STALL_TIMEOUT_MS = 15000;   // 15 seconds
 
   const controller = new AbortController();
@@ -451,7 +446,7 @@ async function streamSingleModel({
 
   const overallTimer = setTimeout(() => {
     timedOut = true;
-    controller.abort('timeout (35s)');
+    controller.abort('timeout (25s)');
   }, OVERALL_TIMEOUT_MS);
 
   let stallTimer = null;
@@ -541,7 +536,6 @@ async function streamSingleModel({
         text: '',
         result: 'empty answer',
         error: new Error('Empty response received from model stream'),
-        suggestedModel: null,
       };
     }
 
@@ -549,12 +543,11 @@ async function streamSingleModel({
       success: true,
       text: accumulatedText,
       result: 'success',
-      suggestedModel: null,
     };
   } catch (err) {
     let resultType = 'error';
     if (timedOut) {
-      resultType = 'timeout (35s)';
+      resultType = 'timeout (25s)';
     } else if (stalled) {
       resultType = 'stalled (no chunk for 15s)';
     } else if (err?.name === 'AbortError') {
@@ -565,14 +558,11 @@ async function streamSingleModel({
       resultType = err?.message || String(err);
     }
 
-    const suggestedModel = extractSuggestedModel(err?.message);
-
     return {
       success: false,
       text: '',
       result: resultType,
       error: err,
-      suggestedModel,
     };
   } finally {
     clearTimeout(overallTimer);
@@ -582,7 +572,7 @@ async function streamSingleModel({
 
 /**
  * Executes the multi-tier fallback chain with streaming and partial-answer continuation.
- * Follows tiers: Claude Opus 4.8 -> Claude Sonnet 4.6 -> Gemini 3.8 Flash -> 3.7 -> 3.6.
+ * Follows tiers: gemini-3.8-flash -> gemini-3.6-flash -> claude-fable-5 -> claude-sonnet-5.
  * Logs backend telemetry only; user never sees model switching.
  */
 async function callMultiModelWithContinuation(content) {
@@ -593,6 +583,7 @@ async function callMultiModelWithContinuation(content) {
   let partialText = '';
   let finalStatus = 'all_failed';
   let tiersAttempted = 0;
+  const modelsUsed = [];
 
   const languageInstruction = content.language
     ? `\n\nCRITICAL LANGUAGE REQUIREMENT: All headings, explanations, bullet points, and extracted terms must be written strictly in ${content.language}.`
@@ -643,10 +634,12 @@ async function callMultiModelWithContinuation(content) {
       partialText = isContinuation
         ? joinContinuationText(partialText, res.text)
         : res.text;
+      modelsUsed.push(model);
 
       console.log(
         `[CampusSync Backend] [Tier ${tierNumber}: ${model}] END at ${new Date(tierEndTime).toISOString()} | Elapsed: ${elapsedMs}ms | Result: success | Total chars: ${partialText.length}`
       );
+      console.log(`[CampusSync Backend] Request answered by model: ${model} (${provider}) in ${elapsedMs}ms`);
       finalStatus = 'success';
       break;
     }
@@ -661,44 +654,15 @@ async function callMultiModelWithContinuation(content) {
       partialText = isContinuation
         ? joinContinuationText(partialText, tierAccumulatedText)
         : tierAccumulatedText;
+      modelsUsed.push(`${model} (partial)`);
       console.log(`[CampusSync Backend] [Tier ${tierNumber}: ${model}] Preserved ${tierAccumulatedText.length} partial characters for next tier continuation.`);
-    }
-
-    // Check if error suggests a replacement model name
-    if (res.suggestedModel) {
-      console.log(`[CampusSync Backend] [Tier ${tierNumber}: ${model}] Model suggested replacement: ${res.suggestedModel}. Attempting suggested model...`);
-      const sugStartTime = Date.now();
-      let sugAccumulated = '';
-      const sugRes = await streamSingleModel({
-        provider,
-        modelName: res.suggestedModel,
-        content,
-        partialText,
-        effectiveSystemPrompt,
-        anthropicApiKey: anthropicKey,
-        geminiApiKey: geminiKey,
-        onChunk: (chunk) => {
-          sugAccumulated += chunk;
-        },
-      });
-      const sugElapsedMs = Date.now() - sugStartTime;
-      if (sugRes.success && sugRes.text) {
-        partialText = isContinuation
-          ? joinContinuationText(partialText, sugRes.text)
-          : sugRes.text;
-        console.log(`[CampusSync Backend] [Suggested: ${res.suggestedModel}] SUCCESS in ${sugElapsedMs}ms | Total chars: ${partialText.length}`);
-        finalStatus = 'success';
-        break;
-      }
-      if (sugAccumulated.trim().length > 0) {
-        partialText = joinContinuationText(partialText, sugAccumulated);
-      }
     }
   }
 
   const totalElapsedMs = Date.now() - requestStartTime;
+  const answeredBy = modelsUsed.length > 0 ? modelsUsed.join(' -> ') : 'none';
   console.log(
-    `[CampusSync Backend] Total request time: ${totalElapsedMs}ms across ${tiersAttempted} tiers attempted. Final status: ${finalStatus} | Total characters: ${partialText.length}`
+    `[CampusSync Backend] Total request time: ${totalElapsedMs}ms across ${tiersAttempted} tiers attempted. Answered by: ${answeredBy} | Final status: ${finalStatus} | Total characters: ${partialText.length}`
   );
 
   return {
